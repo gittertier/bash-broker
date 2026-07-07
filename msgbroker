@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+#
+# msgbroker - a simple pub/sub message broker using named pipes (FIFOs)
+#                as transport and JSON as the message format.
+#
+# Requires: bash, jq, coreutils (mkfifo, flock, timeout)
+#
+# Usage:
+#   msgbroker start                      Start the broker (foreground)
+#   msgbroker stop                       Stop a running broker
+#   msgbroker publish <topic> <json>     Publish a JSON payload to a topic
+#   msgbroker subscribe <topic>          Subscribe and print incoming messages
+#   msgbroker topics                     List known topics and subscriber counts
+#
+# How it works:
+#   - The broker owns one well-known control FIFO. Every client (publisher or
+#     subscriber) writes a single-line JSON "command" into it.
+#   - Each subscriber creates its own private FIFO and tells the broker about
+#     it via a {"action":"subscribe",...} command. The broker remembers the
+#     mapping topic -> [subscriber fifo paths] in a plain text file per topic,
+#     guarded by flock so concurrent updates don't corrupt it.
+#   - A publish command carries the topic + JSON payload. The broker wraps it
+#     in an envelope (topic, timestamp, data) and fans it out to every
+#     subscriber FIFO for that topic, in parallel background jobs.
+#   - Writing to a FIFO blocks until a reader is attached, so every delivery
+#     is wrapped in `timeout` to skip/clean up dead or slow subscribers
+#     instead of hanging the broker.
+
+set -uo pipefail
+
+BROKER_DIR="${BROKER_DIR:-/tmp/msgbroker}"
+CONTROL_FIFO="$BROKER_DIR/control.fifo"
+SUB_DIR="$BROKER_DIR/subscribers"
+TOPIC_DIR="$BROKER_DIR/topics"
+PID_FILE="$BROKER_DIR/broker.pid"
+DELIVER_TIMEOUT=2
+
+log() { echo "[broker $(date '+%H:%M:%S')] $*" >&2; }
+
+require_jq() {
+  command -v jq >/dev/null 2>&1 || { echo "Error: this script requires 'jq'. Install it (e.g. apt install jq) and retry." >&2; exit 1; }
+}
+
+init_dirs() {
+  mkdir -p "$SUB_DIR" "$TOPIC_DIR"
+  [[ -p "$CONTROL_FIFO" ]] || mkfifo "$CONTROL_FIFO"
+}
+
+send_control() {
+  # send_control <json-line>   (best-effort, times out if broker is stuck/gone)
+  local msg="$1"
+  timeout "$DELIVER_TIMEOUT" bash -c 'printf "%s\n" "$1" > "$2"' _ "$msg" "$CONTROL_FIFO"
+}
+
+broker_running() {
+  [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Subscriber registry helpers (one file per topic, one FIFO path per line)
+# ---------------------------------------------------------------------------
+
+topic_file() { echo "$TOPIC_DIR/$1.subs"; }
+topic_lock() { echo "$TOPIC_DIR/$1.lock"; }
+
+register_subscriber() {
+  local topic="$1" fifo="$2"
+  local file lock
+  file=$(topic_file "$topic"); lock=$(topic_lock "$topic")
+  touch "$file" "$lock"
+  (
+    flock -x 200
+    grep -qxF "$fifo" "$file" 2>/dev/null || echo "$fifo" >> "$file"
+  ) 200>"$lock"
+  log "subscribed: topic='$topic' fifo='$fifo'"
+}
+
+unregister_subscriber() {
+  local topic="$1" fifo="$2"
+  local file lock
+  file=$(topic_file "$topic"); lock=$(topic_lock "$topic")
+  [[ -f "$file" ]] || return 0
+  touch "$lock"
+  (
+    flock -x 200
+    grep -vxF "$fifo" "$file" > "$file.tmp" 2>/dev/null || true
+    mv "$file.tmp" "$file"
+  ) 200>"$lock"
+  log "unsubscribed: topic='$topic' fifo='$fifo'"
+}
+
+# ---------------------------------------------------------------------------
+# Broker daemon
+# ---------------------------------------------------------------------------
+
+deliver_one() {
+  # deliver_one <fifo> <envelope-json> <topic>
+  local fifo="$1" envelope="$2" topic="$3"
+  if [[ ! -p "$fifo" ]]; then
+    unregister_subscriber "$topic" "$fifo"
+    return
+  fi
+  if ! timeout "$DELIVER_TIMEOUT" bash -c 'printf "%s\n" "$1" > "$2"' _ "$envelope" "$fifo" 2>/dev/null; then
+    log "subscriber unresponsive, dropping: $fifo"
+    unregister_subscriber "$topic" "$fifo"
+  fi
+}
+
+broadcast() {
+  local topic="$1" data="$2"
+  local file envelope
+  file=$(topic_file "$topic")
+  [[ -s "$file" ]] || { log "publish on '$topic': no subscribers"; return; }
+
+  envelope=$(jq -c -n \
+    --arg topic "$topic" \
+    --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson data "$data" \
+    '{topic: $topic, timestamp: $ts, data: $data}')
+
+  while IFS= read -r fifo; do
+    [[ -n "$fifo" ]] || continue
+    deliver_one "$fifo" "$envelope" "$topic" &
+  done < "$file"
+}
+
+handle_command() {
+  local line="$1"
+  local action topic
+
+  if ! jq -e . >/dev/null 2>&1 <<<"$line"; then
+    log "ignoring malformed command (not valid JSON): $line"
+    return
+  fi
+
+  action=$(jq -r '.action // empty' <<<"$line")
+  topic=$(jq -r '.topic // empty' <<<"$line")
+
+  case "$action" in
+    subscribe)
+      local fifo
+      fifo=$(jq -r '.fifo // empty' <<<"$line")
+      [[ -n "$topic" ]] && [[ -n "$fifo" ]] && register_subscriber "$topic" "$fifo"
+      ;;
+    unsubscribe)
+      local fifo
+      fifo=$(jq -r '.fifo // empty' <<<"$line")
+      [[ -n "$topic" ]] && [[ -n "$fifo" ]] && unregister_subscriber "$topic" "$fifo"
+      ;;
+    publish)
+      local data
+      data=$(jq -c '.data // {}' <<<"$line")
+      [[ -n "$topic" ]] && broadcast "$topic" "$data"
+      ;;
+    *)
+      log "unknown action: '$action'"
+      ;;
+  esac
+}
+
+cleanup_broker() {
+  log "shutting down"
+  rm -f "$PID_FILE"
+  exit 0
+}
+
+cmd_start() {
+  require_jq
+  if broker_running; then
+    echo "Broker already running (pid $(cat "$PID_FILE"))" >&2
+    exit 1
+  fi
+  init_dirs
+  echo $$ > "$PID_FILE"
+  trap cleanup_broker EXIT INT TERM
+
+  log "started (pid $$)"
+  log "control fifo: $CONTROL_FIFO"
+
+  # open control fifo on own fd for non-blocking
+  exec 3<> "$CONTROL_FIFO"
+  while true; do
+    if read -r -u 3 line; then
+      [[ -n "$line" ]] && handle_command "$line" &
+    fi
+  done
+}
+
+cmd_stop() {
+  if broker_running; then
+    kill "$(cat "$PID_FILE")"
+    echo "Broker stopped"
+  else
+    echo "Broker is not running"
+  fi
+  rm -f "$PID_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# Client commands
+# ---------------------------------------------------------------------------
+
+cmd_publish() {
+  require_jq
+  local topic="$1" data="$2"
+  init_dirs
+  broker_running || { echo "Error: broker is not running. Start it with '$0 start'." >&2; exit 1; }
+
+  if ! jq -e . >/dev/null 2>&1 <<<"$data"; then
+    echo "Error: payload is not valid JSON: $data" >&2
+    exit 1
+  fi
+
+  local msg
+  msg=$(jq -c -n --arg topic "$topic" --argjson data "$data" \
+    '{action: "publish", topic: $topic, data: $data}')
+
+  if send_control "$msg"; then
+    echo "Published to '$topic'"
+  else
+    echo "Error: could not reach broker (timed out)" >&2
+    exit 1
+  fi
+}
+
+cmd_subscribe() {
+  require_jq
+  local topic="$1"
+  init_dirs
+  broker_running || { echo "Error: broker is not running. Start it with '$0 start'." >&2; exit 1; }
+
+  local myfifo="$SUB_DIR/sub_$$_$(date +%s%N).fifo"
+  mkfifo "$myfifo"
+
+  cleanup_sub() {
+    local unsub
+    unsub=$(jq -c -n --arg topic "$topic" --arg fifo "$myfifo" \
+      '{action: "unsubscribe", topic: $topic, fifo: $fifo}')
+    send_control "$unsub" >/dev/null 2>&1
+    rm -f "$myfifo"
+    exit
+  }
+  trap cleanup_sub EXIT INT TERM
+
+  local submsg
+  submsg=$(jq -c -n --arg topic "$topic" --arg fifo "$myfifo" \
+    '{action: "subscribe", topic: $topic, fifo: $fifo}')
+  send_control "$submsg" || { echo "Error: could not reach broker" >&2; exit 1; }
+
+  echo "Subscribed to '$topic'. Listening on $myfifo (Ctrl+C to stop)..."
+
+  # open fifo on own fd for non-blocking
+  exec 4<> "$myfifo"
+  while read -r -u 4 line; do
+    echo "$line" | jq -c . 2>/dev/null || echo "$line"
+  done
+}
+
+cmd_topics() {
+  init_dirs
+  shopt -s nullglob
+  local any=0
+  for f in "$TOPIC_DIR"/*.subs; do
+    any=1
+    local topic count
+    topic=$(basename "$f" .subs)
+    count=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
+    : "${count:=0}"
+    echo "$topic: $count subscriber(s)"
+  done
+  [[ "$any" -eq 0 ]] && echo "No topics yet."
+}
+
+usage() {
+  cat <<EOF
+Usage: $0 <command> [args]
+
+Commands:
+  start                       Start the broker daemon (runs in foreground)
+  stop                        Stop the running broker
+  publish <topic> <json>      Publish a JSON payload to <topic>
+  subscribe <topic>           Subscribe to <topic> and print messages as they arrive
+  topics                      List topics and their subscriber counts
+
+Examples:
+  $0 start &
+  $0 subscribe news &
+  $0 publish news '{"headline":"Hello world","priority":1}'
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    publish) shift; [[ $# -eq 2 ]] || { usage; exit 1; }; cmd_publish "$1" "$2" ;;
+    subscribe) shift; [[ $# -eq 1 ]] || { usage; exit 1; }; cmd_subscribe "$1" ;;
+    topics) cmd_topics ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"
